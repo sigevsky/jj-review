@@ -46,9 +46,22 @@ local function run()
   review.raw()
   check(lines(), { 'first' })
   assert(not vim.bo.modifiable)
-  review.step(1)
-  vim.wait(200)
-  local p = assert(require('jjreview.tree').current())
+  local tree = require('jjreview.tree')
+  local p = assert(tree.current())
+  local win = p.list.win.win
+  local function switch(delta, index)
+    review.step(delta)
+    vim.wait(200)
+    assert(tree.current() == p and not p.closed and p.list.win.win == win, 'switch replaced the sidebar')
+    check(vim.t.jj_review_index, index)
+    assert(p.title:match('^' .. index .. '/2'))
+  end
+  switch(1, 2)
+  switch(-1, 1)
+  check(lines(), { 'base', 'first' })
+  for item in p:iter() do assert(item.text ~= 'added.kt', 'stale file from second changeset') end
+  switch(1, 2)
+  assert(vim.v.errmsg == '', vim.v.errmsg)
   for item, i in p:iter() do if item.text == filename then p.list:view(i); break end end
   local idx, top = p.list.cursor, p.list.top
   p:action('confirm')

@@ -3,6 +3,8 @@
 local M = {}
 local source = 'jj_review'
 local selected = {}
+-- Each sidebar keeps its callbacks and windows; only their current tree changes.
+local states = setmetatable({}, { __mode = 'k' })
 
 local source_dirs = { java = true, kotlin = true, groovy = true, scala = true, resources = true }
 local function child(parent, path, label, entry)
@@ -43,12 +45,10 @@ function M.current()
   return Snacks.picker.get({ source = source, tab = true })[1]
 end
 
-function M.show(root, base, entries, open, title)
-  local previous = M.current()
-  if previous then previous:close() end
+local function model_for(root, base, entries, open, title)
   local key = root .. '\0' .. base
   local top = { id = root .. '/', file = root, children = {} }
-  local folded, active = {}, entries[1]
+  local active = entries[1]
   for _, entry in ipairs(entries) do
     local n, rel = top, entry.path
     -- Group conventional JVM sources by module and source set, without loading Gradle.
@@ -67,10 +67,42 @@ function M.show(root, base, entries, open, title)
     if entry.path == selected[key] then active = entry end
   end
   selected[key] = active.path
-  open(active)
+  return { root = root, key = key, top = top, folded = {}, active = active, open = open,
+    title = ('%s · %d files'):format(title, #entries) }
+end
+
+local function point(p, id)
+  for item, i in p:iter() do
+    if item.node_id == id then p.list:view(i); break end
+  end
+end
+
+local function refresh(p, model, id)
+  if not p:filter():is_empty() then p.input:set('', '') end
+  p:find({ on_done = function()
+    if not p.closed and states[p] == model then point(p, id) end
+  end })
+end
+
+function M.show(root, base, entries, open, title)
+  local model = model_for(root, base, entries, open, title)
+  open(model.active)
+  local active_id = vim.fs.joinpath(root, model.active.path)
+  local p = M.current()
+  if p then
+    states[p] = model
+    p.title = model.title
+    p:set_cwd(root)
+    p.list:set_selected()
+    refresh(p, model, active_id)
+    p:focus('list')
+    return
+  end
 
   local searching = false
   local function finder(_, ctx)
+    local current = states[ctx.picker] or model -- initial find runs during picker construction
+    local top, folded = current.top, current.folded
     local all = not ctx.filter:is_empty()
     ctx.picker.matcher.opts.keep_parents = all
     local items = {}
@@ -100,17 +132,8 @@ function M.show(root, base, entries, open, title)
     return items
   end
 
-  local function point(p, id)
-    for item, i in p:iter() do
-      if item.node_id == id then p.list:view(i); break end
-    end
-  end
-  local function refresh(p, id)
-    if not p:filter():is_empty() then p.input:set('', '') end
-    p:find({ on_done = function() if not p.closed then point(p, id) end end })
-  end
-  Snacks.picker.pick({
-    source = source, title = ('%s · %d files'):format(title, #entries), cwd = root,
+  p = Snacks.picker.pick({
+    source = source, title = model.title, cwd = root,
     layout = { preset = 'sidebar', preview = false, layout = {
       width = math.min(62, math.max(30, math.floor(vim.o.columns * 0.32))), min_width = 26,
     } },
@@ -123,30 +146,35 @@ function M.show(root, base, entries, open, title)
     end },
     confirm = function(p, item)
       if not item then return end
-      if item.dir then folded[item.node_id] = item.open; refresh(p, item.node_id); return end
+      local current = states[p]
+      if item.dir then current.folded[item.node_id] = item.open; refresh(p, current, item.node_id); return end
       vim.cmd.stopinsert()
-      selected[key] = item.entry.path
+      selected[current.key] = item.entry.path
       -- Browsing doesn't change the tree. Rebuilding it here briefly selects the root.
       if not p:filter():is_empty() then
         local parent = item.parent
-        while parent do folded[parent.node_id] = nil; parent = parent.parent end
-        refresh(p, item.node_id)
+        while parent do current.folded[parent.node_id] = nil; parent = parent.parent end
+        refresh(p, current, item.node_id)
       end
-      open(item.entry)
+      current.open(item.entry)
       p:focus('list')
     end,
     actions = { review_parent = function(p, item)
       if not item then return end
       local dir = item.open and item or item.parent
-      if dir then folded[dir.node_id] = true; refresh(p, dir.node_id) end
+      local current = states[p]
+      if dir then current.folded[dir.node_id] = true; refresh(p, current, dir.node_id) end
     end, expand_all = function(p, item)
-      folded = {}; refresh(p, item and item.node_id or top.id)
+      local current = states[p]
+      current.folded = {}; refresh(p, current, item and item.node_id or current.top.id)
     end },
     win = { list = { keys = { l = 'confirm', h = 'review_parent', E = 'expand_all', ['/'] = 'focus_input' } } },
     on_show = function(p)
-      vim.schedule(function() if not p.closed then point(p, vim.fs.joinpath(root, active.path)) end end)
+      states[p] = states[p] or model
+      vim.schedule(function() if not p.closed and states[p] == model then point(p, active_id) end end)
     end,
   })
+  states[p] = model
 end
 
 return M
