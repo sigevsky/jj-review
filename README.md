@@ -2,6 +2,8 @@
 
 Review Jujutsu changesets in Neovim. Press `Enter` on a file in the sidebar to update the diff, then `j` or `k` to browse the next file.
 
+![Stack review of a Kotlin fare calculator in Ghostty: changed files on the left, unified diff on the right.](docs/stack-review.png)
+
 ## Install with lazy.nvim
 
 Tested with Neovim 0.12.2 and jj 0.41.0. Put `jj` on your `PATH`.
