@@ -27,6 +27,15 @@ function M.read(path)
   return text, reason
 end
 
+-- Don't leave the :tabnew / :vnew placeholder in the buffer switcher
+-- when we replace it with a review or a working file.
+function M.new_window(split)
+  if split then vim.cmd('botright vnew') else vim.cmd.tabnew() end
+  if api.nvim_buf_get_name(0) == '' and vim.bo.buftype == '' and not vim.bo.modified then
+    vim.bo.bufhidden = 'wipe'
+  end
+end
+
 function M.open(win, path)
   local buf = vim.fn.bufadd(path)
   assert(buf > 0, 'Cannot open buffer for ' .. path)

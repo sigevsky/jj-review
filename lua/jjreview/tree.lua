@@ -2,7 +2,13 @@
 -- of a filesystem walk. In particular, removed files still belong in the tree.
 local M = {}
 local source = 'jj_review'
-local selected = {}
+-- Tabs may independently review the same stack. Keep their last selections
+-- separate and let Neovim discard them with the tab.
+local function remember(key, path)
+  local selected = vim.t.jj_review_selected or {}
+  selected[key] = path
+  vim.t.jj_review_selected = selected
+end
 -- Each sidebar keeps its callbacks and windows; only their current tree changes.
 local states = setmetatable({}, { __mode = 'k' })
 
@@ -46,7 +52,8 @@ function M.current()
 end
 
 local function model_for(root, base, entries, open, title)
-  local key = root .. '\0' .. base
+  local key = vim.fs.joinpath(root, base)
+  local previous = (vim.t.jj_review_selected or {})[key]
   local top = { id = root .. '/', file = root, children = {} }
   local active = entries[1]
   for _, entry in ipairs(entries) do
@@ -57,16 +64,18 @@ local function model_for(root, base, entries, open, title)
       module = module:sub(2)
       local dir = module == '' and root or vim.fs.joinpath(root, module)
       n = child(top, vim.fs.joinpath(dir, 'src', set), (module == '' and vim.fs.basename(root) or module) .. ' · ' .. set)
-      n.group = true
+      -- The ordinary folder for e.g. src/main/AndroidManifest.xml can
+      -- coexist with a JVM source-set group rooted at the same path.
+      n.group, n.id = true, 'group:' .. n.file .. '/'
       rel = tail
     end
     for dir in rel:gmatch('([^/]+)/') do
       n = child(n, vim.fs.joinpath(n.file, dir), dir)
     end
     child(n, vim.fs.joinpath(root, entry.path), vim.fs.basename(rel), entry)
-    if entry.path == selected[key] then active = entry end
+    if entry.path == previous then active = entry end
   end
-  selected[key] = active.path
+  remember(key, active.path)
   return { root = root, key = key, top = top, folded = {}, active = active, open = open,
     title = ('%s · %d files'):format(title, #entries) }
 end
@@ -84,10 +93,35 @@ local function refresh(p, model, id)
   end })
 end
 
-function M.show(root, base, entries, open, title)
+-- Reflect a jump made from the diff without stealing focus or opening a hidden tree.
+function M.reveal(review, path)
+  remember(vim.fs.joinpath(review.root, review.target or review.base), path)
+  local id = vim.fs.joinpath(review.root, path)
+  local p = M.current()
+  local hidden = vim.t.jj_review_hidden
+  local folded = p and states[p].folded or hidden and hidden.folded or {}
+  for dir in pairs(folded) do
+    local prefix = dir:gsub('^group:', '')
+    if vim.startswith(id, prefix) then folded[dir] = nil end
+  end
+  if p then refresh(p, states[p], id)
+  elseif hidden then vim.t.jj_review_hidden = { folded = folded, cursor = id } end
+end
+
+function M.hide(p)
+  local state = { folded = states[p].folded, cursor = (p:current() or {}).node_id }
+  p:close()
+  return state
+end
+
+function M.show(root, base, entries, open, title, opts)
+  opts = opts or {}
   local model = model_for(root, base, entries, open, title)
-  open(model.active)
-  local active_id = vim.fs.joinpath(root, model.active.path)
+  if not opts.keep_view then open(model.active) end
+  if opts.hidden then return end
+  local restore = opts.restore or {}
+  model.folded = restore.folded or {}
+  local active_id = restore.cursor or vim.fs.joinpath(root, model.active.path)
   local p = M.current()
   if p then
     states[p] = model
@@ -132,6 +166,12 @@ function M.show(root, base, entries, open, title)
     return items
   end
 
+  local function working_file(item, reveal)
+    if item and item.entry then
+      require('jjreview.navigate').working_file(item.entry, { reveal = reveal })
+    end
+  end
+
   p = Snacks.picker.pick({
     source = source, title = model.title, cwd = root,
     layout = { preset = 'sidebar', preview = false, layout = {
@@ -149,7 +189,7 @@ function M.show(root, base, entries, open, title)
       local current = states[p]
       if item.dir then current.folded[item.node_id] = item.open; refresh(p, current, item.node_id); return end
       vim.cmd.stopinsert()
-      selected[current.key] = item.entry.path
+      remember(current.key, item.entry.path)
       -- Browsing doesn't change the tree. Rebuilding it here briefly selects the root.
       if not p:filter():is_empty() then
         local parent = item.parent
@@ -159,17 +199,31 @@ function M.show(root, base, entries, open, title)
       current.open(item.entry)
       p:focus('list')
     end,
-    actions = { review_parent = function(p, item)
-      if not item then return end
-      local dir = item.open and item or item.parent
-      local current = states[p]
-      if dir then current.folded[dir.node_id] = true; refresh(p, current, dir.node_id) end
-    end, expand_all = function(p, item)
-      local current = states[p]
-      current.folded = {}; refresh(p, current, item and item.node_id or current.top.id)
-    end },
-    win = { list = { keys = { l = 'confirm', h = 'review_parent', E = 'expand_all', ['/'] = 'focus_input' } } },
+    actions = {
+      working_file = function(_, item) working_file(item, false) end,
+      reveal_file = function(_, item) working_file(item, true) end,
+      review_parent = function(p, item)
+        if not item then return end
+        local dir = item.open and item or item.parent
+        local current = states[p]
+        if dir then current.folded[dir.node_id] = true; refresh(p, current, dir.node_id) end
+      end,
+      expand_all = function(p, item)
+        local current = states[p]
+        current.folded = {}; refresh(p, current, item and item.node_id or current.top.id)
+      end,
+    },
+    win = { list = { keys = { l = 'confirm', h = 'review_parent', E = 'expand_all', ['/'] = 'focus_input',
+      gf = 'working_file', gE = 'reveal_file' } } },
     on_show = function(p)
+      -- Snacks equalizes same-side splits as if stacked vertically. These are
+      -- side by side, so resizing their height gives half the screen to cmdheight.
+      local win = p.layout.root.win
+      local split = vim.w[win].snacks_win
+      if split and split.position == 'left' then
+        split.position = nil
+        vim.w[win].snacks_win = split
+      end
       states[p] = states[p] or model
       vim.schedule(function() if not p.closed and states[p] == model then point(p, active_id) end end)
     end,

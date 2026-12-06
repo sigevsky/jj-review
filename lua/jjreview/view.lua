@@ -45,7 +45,7 @@ local function close_split()
     if left and api.nvim_win_is_valid(left) then
       right, left = left, nil
     else
-      vim.cmd('botright vnew')
+      working.new_window(true)
       right = api.nvim_get_current_win()
     end
     vim.t.jj_review_right = right
@@ -68,9 +68,25 @@ function M.open(review, entry)
   local file = repo.contents(review, entry)
   close_split()
   local right = vim.t.jj_review_right
+  local function note()
+    local info = file and metadata.describe(entry, file) or ''
+    local heading = review.heading or ''
+    -- winbar is a statusline format, not a plain-text field. Keep jj text literal.
+    local function literal(s) return (s:gsub('%c', ' '):gsub('%%', '%%%%')) end
+    local text = literal(info .. (info ~= '' and heading ~= '' and '  |  ' or '') .. heading)
+    if review.subject then
+      text = text .. ' · %#Added#+' .. (review.added or '?') .. '%* %#Removed#−' .. (review.removed or '?')
+        .. '%* · %<' .. literal(review.subject)
+    end
+    if text ~= '' then
+      vim.w.jj_previous_winbar = vim.wo.winbar
+      vim.wo.winbar = text
+    end
+  end
   if not file then
     vim.t.jj_review_file = nil
     api.nvim_win_set_buf(right, snapshot('Cannot display this file.', '', entry.path))
+    note()
     return
   end
   vim.t.jj_review_file = { review = review, entry = entry }
@@ -79,15 +95,8 @@ function M.open(review, entry)
     local name = review.target:sub(1, 12) .. '/' .. entry.path
     api.nvim_win_set_buf(right, snapshot(file.after, file.ft, name))
   end
-  local function note()
-    local text = metadata.describe(entry, file)
-    if text ~= '' then
-      vim.w.jj_previous_winbar = vim.wo.winbar
-      vim.wo.winbar = text
-    end
-  end
   if vim.t.jj_review_layout ~= 'split' then
-    unified.show(right, file, function()
+    local patch = unified.show(right, file, function()
       if deleted then vim.notify('File deleted in this revision'); return false end
       if review.target then
         raw_snapshot()
@@ -102,7 +111,7 @@ function M.open(review, entry)
       return true
     end)
     note()
-    return
+    return patch
   end
   if deleted then
     api.nvim_win_set_buf(right, snapshot('', file.ft, 'deleted/' .. entry.path))
@@ -114,17 +123,21 @@ function M.open(review, entry)
   vim.cmd('leftabove vsplit')
   vim.t.jj_review_left = api.nvim_get_current_win()
   api.nvim_win_set_buf(0, snapshot(file.before, file.ft, review.base .. '/' .. entry.old))
-  diff_mode(true)
+  -- Keep the split layout, but don't paint an entirely new file as one big hunk.
+  local compare = entry.status ~= 'A'
+  if compare then diff_mode(true) end
   api.nvim_set_current_win(right)
-  diff_mode(false)
+  if compare then diff_mode(false) end
   note()
   vim.cmd.normal({ args = { 'gg' }, bang = true })
-  if vim.fn.diff_hlID(1, 1) == 0 then vim.cmd('silent! normal! ]c') end
+  if compare and vim.fn.diff_hlID(1, 1) == 0 then vim.cmd('silent! normal! ]c') end
 end
 
 local function active_file()
-  local right = vim.t.jj_review_right
-  if right and api.nvim_win_is_valid(right) then return vim.t.jj_review_file end
+  local right, left = vim.t.jj_review_right, vim.t.jj_review_left
+  if (right and api.nvim_win_is_valid(right)) or (left and api.nvim_win_is_valid(left)) then
+    return vim.t.jj_review_file
+  end
 end
 
 function M.toggle_layout()
@@ -138,6 +151,11 @@ function M.raw()
   local file = active_file()
   if not file then return vim.notify('Open a jj review first') end
   if file.entry.status == 'D' then return vim.notify('File deleted in this revision') end
+  if not api.nvim_win_is_valid(vim.t.jj_review_right) then
+    -- Only the base pane survived. Restore the target before going raw.
+    M.open(file.review, file.entry)
+    if not vim.t.jj_review_file then return end
+  end
   api.nvim_set_current_win(vim.t.jj_review_right)
   if vim.t.jj_review_layout ~= 'split' then
     if vim.fn.exists(':JJReviewRaw') == 2 then vim.cmd.JJReviewRaw() end

@@ -24,10 +24,8 @@ function M.describe(entry, file)
   if entry.mode == 'x-' then table.insert(notes, 'Executable bit removed') end
   if entry.status == 'R' then table.insert(notes, 'Renamed') end
   if entry.status == 'C' then table.insert(notes, 'Copied') end
-  if before == '' and after == '' then
-    if entry.status == 'A' then table.insert(notes, 'Empty file added') end
-    if entry.status == 'D' then table.insert(notes, 'Empty file deleted') end
-  end
+  if entry.status == 'A' then table.insert(notes, after == '' and 'Empty file added' or 'Added file') end
+  if entry.status == 'D' and before == '' then table.insert(notes, 'Empty file deleted') end
   if file.modified then table.insert(notes, 'Includes unsaved edits') end
   return table.concat(notes, ' · ')
 end
